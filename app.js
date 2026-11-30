@@ -1,7 +1,11 @@
 (function () {
-  const WEBHOOK_URL =
-    "https://rimzimb.app.n8n.cloud/webhook/ea2f84c1-d840-434c-bd12-bb3faf8161da";
-  const REQUEST_TIMEOUT_MS = 120000; // contract analysis can take a while
+  // Ingestion: receives the PDF once, right after upload, and (re)builds the vector store.
+  const INGEST_WEBHOOK_URL =
+    "https://rimzimb.app.n8n.cloud/webhook-test/1a38640b-12d9-41ba-a2c6-ff4620a75f93";
+  // Chat: receives only the typed message, once per turn.
+  const CHAT_WEBHOOK_URL =
+    "https://rimzimb.app.n8n.cloud/webhook-test/ecfc56dc-a019-4e44-98fc-8aa6dd9fa912";
+  const REQUEST_TIMEOUT_MS = 120000; // indexing and analysis can take a while
   const NOT_FOUND_REPLY = "This information is not mentioned in the contract.";
 
   const dropZone = document.getElementById("drop-zone");
@@ -21,8 +25,13 @@
   const sendBtn = form.querySelector('button[type="submit"]');
   const chips = document.querySelectorAll(".chip");
 
-  let currentFile = null;
+  const PLACEHOLDER_READY = input.placeholder;
+
   let currentUrl = null;
+  // "none" (no file yet) | "indexing" | "ready" | "error"
+  let ingestState = "none";
+  // Bumped on every upload so a slow, older ingestion can't overwrite a newer one.
+  let ingestRun = 0;
   let waitingForReply = false;
 
   /* ---------- File upload ---------- */
@@ -37,6 +46,11 @@
     return (bytes / (1024 * 1024)).toFixed(1) + " MB";
   }
 
+  function setBadge(text, variant) {
+    statusBadge.textContent = text;
+    statusBadge.className = "badge badge-" + variant;
+  }
+
   function loadFile(file) {
     if (!file) return;
     if (!isPdf(file)) {
@@ -45,7 +59,6 @@
     }
     dropError.textContent = "";
 
-    currentFile = file;
     if (currentUrl) URL.revokeObjectURL(currentUrl);
     currentUrl = URL.createObjectURL(file);
 
@@ -57,11 +70,51 @@
     fileNameEl.textContent = file.name;
     fileSizeEl.textContent = "· " + formatSize(file.size);
     filePill.hidden = false;
-    statusBadge.textContent = "Uploaded";
-    statusBadge.className = "badge badge-active";
     uploadBtnLabel.textContent = "Replace contract";
 
-    addMessage("assistant", "I've loaded " + file.name + ". Ask me anything about it.");
+    ingest(file);
+  }
+
+  async function ingest(file) {
+    const run = ++ingestRun;
+    ingestState = "indexing";
+    setBadge("Indexing…", "pending");
+    updateChatAvailability();
+
+    const content = createMessage("assistant");
+    renderStatus(content, "Indexing contract…");
+    scrollToBottom();
+
+    const body = new FormData();
+    body.append("data", file, file.name);
+
+    // A newer upload took over while this one was in flight: retire its status bubble.
+    const superseded = () =>
+      content.replaceChildren(el("div", "bubble", file.name + " was replaced by a newer upload."));
+
+    try {
+      await postForm(INGEST_WEBHOOK_URL, body, "indexing service");
+      if (run !== ingestRun) return superseded();
+      ingestState = "ready";
+      setBadge("Ready", "active");
+      content.replaceChildren(
+        el("div", "bubble", "I've indexed " + file.name + ". Ask me anything about it.")
+      );
+    } catch (err) {
+      if (run !== ingestRun) return superseded();
+      ingestState = "error";
+      setBadge("Indexing failed", "error");
+      renderError(
+        content,
+        "Couldn't index " + file.name + ". " + err.message +
+          " Use “Replace contract” to upload it again."
+      );
+    } finally {
+      if (run === ingestRun) {
+        updateChatAvailability();
+        scrollToBottom();
+      }
+    }
   }
 
   function openPicker() {
@@ -140,6 +193,14 @@
     content.appendChild(bubble);
   }
 
+  // A bubble with the typing dots followed by a short status label.
+  function renderStatus(content, text) {
+    const bubble = el("div", "bubble status-bubble");
+    bubble.innerHTML = '<span class="typing" aria-hidden="true"><span></span><span></span><span></span></span>';
+    bubble.appendChild(el("span", null, text));
+    content.replaceChildren(bubble);
+  }
+
   function renderAnswer(content, answer) {
     content.replaceChildren(el("div", "bubble", answer.response));
 
@@ -167,7 +228,28 @@
     content.replaceChildren(el("div", "bubble", text));
   }
 
-  /* ---------- Webhook ---------- */
+  /* ---------- Webhooks ---------- */
+
+  // POSTs form-data with a timeout; returns the Response or throws a friendly Error.
+  async function postForm(url, body, serviceName) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(url, { method: "POST", body, signal: controller.signal });
+    } catch (err) {
+      if (err.name === "AbortError") throw new Error("The request timed out. Please try again.");
+      throw new Error(
+        "Couldn't reach the " + serviceName + ". Check your connection, and that the n8n workflow is listening."
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      throw new Error("The " + serviceName + " returned an error (HTTP " + res.status + ").");
+    }
+    return res;
+  }
 
   // Checks the webhook's JSON and normalises it to {response, citation[], reasoning}.
   function parseAnswer(data) {
@@ -182,29 +264,11 @@
     return { response: data.response.trim() || NOT_FOUND_REPLY, citation, reasoning };
   }
 
-  async function askWebhook(file, message) {
+  async function askWebhook(message) {
     const body = new FormData();
-    body.append("file", file, file.name);
     body.append("message", message);
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    let res;
-    try {
-      res = await fetch(WEBHOOK_URL, { method: "POST", body, signal: controller.signal });
-    } catch (err) {
-      if (err.name === "AbortError") throw new Error("The request timed out. Please try again.");
-      throw new Error(
-        "Couldn't reach the contract assistant. Check your connection, and that the n8n workflow is listening."
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (!res.ok) {
-      throw new Error("The contract assistant returned an error (HTTP " + res.status + ").");
-    }
-
+    const res = await postForm(CHAT_WEBHOOK_URL, body, "contract assistant");
     let data;
     try {
       data = await res.json();
@@ -214,20 +278,29 @@
     return parseAnswer(data);
   }
 
+  /* ---------- Chat availability ---------- */
+
+  // Chat works only once the current contract is indexed, and one question at a time.
+  function updateChatAvailability() {
+    const ready = ingestState === "ready";
+    const canSend = ready && !waitingForReply;
+    input.disabled = !ready;
+    sendBtn.disabled = !canSend;
+    chips.forEach((c) => (c.disabled = !canSend));
+    input.placeholder =
+      ingestState === "indexing" ? "Indexing contract…"
+      : ready ? PLACEHOLDER_READY
+      : "Upload a contract to start asking questions";
+  }
+
   function setBusy(busy) {
     waitingForReply = busy;
-    sendBtn.disabled = busy;
-    chips.forEach((c) => (c.disabled = busy));
+    updateChatAvailability();
   }
 
   async function send(text) {
     text = text.trim();
-    if (!text || waitingForReply) return;
-
-    if (!currentFile) {
-      addMessage("assistant", "Please upload a PDF contract first, then ask your question.");
-      return;
-    }
+    if (!text || waitingForReply || ingestState !== "ready") return;
 
     addMessage("user", text);
     input.value = "";
@@ -239,7 +312,7 @@
     scrollToBottom();
 
     try {
-      renderAnswer(content, await askWebhook(currentFile, text));
+      renderAnswer(content, await askWebhook(text));
     } catch (err) {
       renderError(content, err.message);
     } finally {
@@ -270,4 +343,6 @@
   input.addEventListener("input", autoResize);
 
   chips.forEach((chip) => chip.addEventListener("click", () => send(chip.textContent)));
+
+  updateChatAvailability();
 })();
