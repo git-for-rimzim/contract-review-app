@@ -1,10 +1,13 @@
 (function () {
+  // Webhook URLs come from config.js (window.APP_CONFIG); see config.example.js.
+  const APP_CONFIG = window.APP_CONFIG || {};
   // Ingestion: receives the PDF once, right after upload, and (re)builds the vector store.
-  const INGEST_WEBHOOK_URL =
-    "https://rimzimb.app.n8n.cloud/webhook-test/1a38640b-12d9-41ba-a2c6-ff4620a75f93";
+  const INGEST_WEBHOOK_URL = APP_CONFIG.INGEST_WEBHOOK_URL || "";
   // Chat: receives only the typed message, once per turn.
-  const CHAT_WEBHOOK_URL =
-    "https://rimzimb.app.n8n.cloud/webhook-test/ecfc56dc-a019-4e44-98fc-8aa6dd9fa912";
+  const CHAT_WEBHOOK_URL = APP_CONFIG.CHAT_WEBHOOK_URL || "";
+  if (!INGEST_WEBHOOK_URL || !CHAT_WEBHOOK_URL) {
+    console.error("[config] INGEST_WEBHOOK_URL / CHAT_WEBHOOK_URL missing. Copy config.example.js to config.js and fill it in.");
+  }
   const REQUEST_TIMEOUT_MS = 120000; // indexing and analysis can take a while
   const NOT_FOUND_REPLY = "This information is not mentioned in the contract.";
 
@@ -33,6 +36,14 @@
   // Bumped on every upload so a slow, older ingestion can't overwrite a newer one.
   let ingestRun = 0;
   let waitingForReply = false;
+  // Display name of the loaded contract; also the key chat history is saved under.
+  let currentContractName = null;
+
+  // "Master_Services_Agreement.pdf" → "Master_Services_Agreement"
+  function contractNameFromFile(fileName) {
+    const name = String(fileName || "").replace(/\.[^./\\]+$/, "").trim();
+    return name || "Untitled contract";
+  }
 
   /* ---------- File upload ---------- */
 
@@ -67,6 +78,7 @@
     viewer.hidden = false;
     dropZone.hidden = true;
 
+    currentContractName = contractNameFromFile(file.name);
     fileNameEl.textContent = file.name;
     fileSizeEl.textContent = "· " + formatSize(file.size);
     filePill.hidden = false;
@@ -80,6 +92,9 @@
     ingestState = "indexing";
     setBadge("Indexing…", "pending");
     updateChatAvailability();
+
+    // Earlier questions about a contract with this name go above the new session.
+    loadPriorHistory(currentContractName, run);
 
     const content = createMessage("assistant");
     renderStatus(content, "Indexing contract…");
@@ -156,8 +171,8 @@
     messages.scrollTop = messages.scrollHeight;
   }
 
-  // Returns the content column for a new message row.
-  function createMessage(role) {
+  // Returns the content column for a new message row (appended to `parent`).
+  function createMessage(role, parent = messages) {
     const row = document.createElement("div");
     row.className = "message " + role;
     if (role !== "user") {
@@ -170,7 +185,7 @@
     const content = document.createElement("div");
     content.className = "message-content";
     row.appendChild(content);
-    messages.appendChild(row);
+    parent.appendChild(row);
     return content;
   }
 
@@ -227,6 +242,74 @@
     content.closest(".message").classList.add("error");
     content.replaceChildren(el("div", "bubble", text));
   }
+
+  // Renders one saved question + answer with the same components as a live turn.
+  function renderTurn(parent, row) {
+    createMessage("user", parent).appendChild(el("div", "bubble", row.question));
+    renderAnswer(createMessage("assistant", parent), {
+      response: row.response,
+      citation: Array.isArray(row.citation) ? row.citation : [],
+      reasoning: row.reasoning || "",
+    });
+  }
+
+  // "Earlier conversation · 3 questions" divider between saved and new turns.
+  function historyDivider(text) {
+    const divider = el("div", "history-divider");
+    divider.setAttribute("role", "separator");
+    divider.appendChild(el("span", "history-divider-label", text));
+    return divider;
+  }
+
+  /* ---------- Saved chat history (Supabase) ---------- */
+
+  // Fire-and-forget: saving must never block, delay or break the chat.
+  function saveTurn(contractName, question, answer) {
+    try {
+      const db = window.SupabaseDB;
+      if (!db || !db.configured) return;
+      db.insertChatMessage({
+        contract_name: contractName || "Untitled contract",
+        question,
+        response: answer.response,
+        citation: answer.citation.length ? answer.citation : null,
+        reasoning: answer.reasoning || null,
+      }).catch((err) => console.warn("[chat history] save failed", err));
+    } catch (err) {
+      console.warn("[chat history] save failed", err);
+    }
+  }
+
+  // Shows earlier turns for this contract above the new session. Silent on failure.
+  async function loadPriorHistory(contractName, run) {
+    const db = window.SupabaseDB;
+    if (!db || !db.configured || !contractName) return;
+
+    const block = el("div", "prior-history");
+    block.setAttribute("aria-label", "Earlier conversation about " + contractName);
+    block.hidden = true;
+    messages.appendChild(block);
+
+    try {
+      const rows = await db.getChatMessages(contractName);
+      if (run !== ingestRun || !rows.length) return block.remove();
+      const n = rows.length;
+      block.appendChild(historyDivider("Earlier conversation · " + n + (n === 1 ? " question" : " questions")));
+      rows.forEach((row) => renderTurn(block, row));
+      block.appendChild(historyDivider("New session"));
+      block.hidden = false;
+      scrollToBottom();
+    } catch (err) {
+      block.remove();
+      console.warn("[chat history] could not load earlier messages", err);
+    }
+  }
+
+  // Shared with history.js so saved conversations look identical to live ones.
+  window.ContractChat = {
+    renderTurn,
+    getCurrentContractName: () => currentContractName,
+  };
 
   /* ---------- Webhooks ---------- */
 
@@ -301,6 +384,7 @@
   async function send(text) {
     text = text.trim();
     if (!text || waitingForReply || ingestState !== "ready") return;
+    const contractName = currentContractName; // the contract this question is about
 
     addMessage("user", text);
     input.value = "";
@@ -312,7 +396,9 @@
     scrollToBottom();
 
     try {
-      renderAnswer(content, await askWebhook(text));
+      const answer = await askWebhook(text);
+      renderAnswer(content, answer);
+      saveTurn(contractName, text, answer); // after display; never awaited
     } catch (err) {
       renderError(content, err.message);
     } finally {

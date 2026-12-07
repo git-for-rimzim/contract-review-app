@@ -15,6 +15,8 @@ Built with plain HTML, CSS and JavaScript — no frameworks, no npm, no build st
   - a short **reasoning** note explaining how the citations support the answer
 - **Clear "not found" answers**: if the contract doesn't cover the question, the app says so instead of guessing.
 - **Suggested questions**: one-click prompts such as "Summarize key obligations".
+- **Saved chat history**: every answered question is saved to Supabase under the contract's name. **Chat history** in the header lists past conversations by contract, and re-uploading a contract with the same name brings its earlier conversation back into the chat.
+- **Feedback form**: a **Feedback** button opens a short form (1–5 rating, comment, optional name and email) that is saved to Supabase.
 - **Polished UI**: built on the team design system (blue brand palette, Inter type scale, 4px spacing grid), with a typing indicator, friendly error messages, and layouts for desktop, tablet and phone.
 
 ## Run it locally
@@ -23,7 +25,8 @@ Built with plain HTML, CSS and JavaScript — no frameworks, no npm, no build st
    ```bash
    git clone https://github.com/git-for-rimzim/contract-review-app.git
    ```
-2. Open `index.html` in your web browser by double-clicking it.
+2. Copy `config.example.js` to `config.js` and fill in your Supabase project URL and **publishable** key (Supabase dashboard → Project Settings → API Keys). `config.js` is git-ignored, so it is never committed. Never put a `service_role` or secret key in it.
+3. Open `index.html` in your web browser by double-clicking it.
 
 That's it — there's nothing to install.
 
@@ -67,10 +70,25 @@ Called for each question, after indexing has succeeded.
 
 If the contract doesn't contain the answer, `response` is `"This information is not mentioned in the contract."`, `citation` is `[]` and `reasoning` is `""`.
 
+## Supabase
+
+The app has no login, so the database is locked down with row-level security instead:
+
+| Table | What it stores | Public access |
+|---|---|---|
+| `feedback` | rating, feedback, name, email, created_at | insert only |
+| `chat_messages` | contract_name, question, response, citation, reasoning, created_at | insert and read only |
+
+A read-only view, `chat_contracts`, groups saved chats by contract for the history list. Nobody using the public key can edit or delete rows, or read feedback. Without `config.js` the app still works; chats just aren't saved and history is unavailable.
+
 ## Project structure
 
 ```
 index.html   Page layout: header, contract panel, chat panel
 styles.css   Design-system tokens, styling and responsive layout
 app.js       PDF upload and indexing, chat, and webhook integration
+supabase.js  Small Supabase client (plain fetch, publishable key only)
+feedback.js  Feedback dialog: validation and saving
+history.js   Chat history dialog
+config.example.js  Template for config.js (your Supabase URL and key)
 ```

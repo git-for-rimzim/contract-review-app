@@ -1,2 +1,7 @@
 .DS_Store
 .claude/
+
+# Local secrets / config (see config.example.js)
+.env
+.env.*
+config.js
