@@ -233,6 +233,9 @@
       form.hidden = true;
       formIntro.hidden = true;
       successView.hidden = false;
+      // Name the dialog after the success view, not the (now hidden) form.
+      dialog.setAttribute("aria-labelledby", "feedback-success-title");
+      dialog.removeAttribute("aria-describedby");
       successTitle.focus();
     } catch (err) {
       setSubmitting(false);
@@ -257,5 +260,7 @@
     successView.hidden = true;
     formIntro.hidden = false;
     form.hidden = false;
+    dialog.setAttribute("aria-labelledby", "feedback-title");
+    dialog.setAttribute("aria-describedby", "feedback-desc");
   }
 })();

@@ -52,6 +52,7 @@
   function showError(err) {
     console.warn("[history] load failed:", err);
     errorText.textContent = friendlyError(err);
+    retryBtn.hidden = false;
     show("error");
   }
 
@@ -178,6 +179,15 @@
 
   function renderThread(rows) {
     threadEl.textContent = "";
+    if (!window.ContractChat) {
+      // app.js didn't load, so messages can't be drawn; retrying wouldn't help.
+      console.warn("[history] window.ContractChat is missing; is app.js loaded before history.js?");
+      subtitle.textContent = "";
+      errorText.textContent = "Chat history can't be shown right now. Please reload the page.";
+      retryBtn.hidden = true;
+      show("error");
+      return;
+    }
     if (!rows.length) {
       subtitle.textContent = "";
       show("empty");

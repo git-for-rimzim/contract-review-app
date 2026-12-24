@@ -5,3 +5,4 @@
 .env
 .env.*
 config.js
+foundry-config.js

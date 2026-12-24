@@ -28,7 +28,9 @@ window.SupabaseDB = (function () {
   if (privileged) {
     console.error("[supabase] config.js contains a privileged key. It will not be used. Use the publishable/anon key only.");
   }
-  const configured = Boolean(BASE_URL && KEY && !privileged);
+  // Unfilled placeholders ("YOUR_…") or a non-http(s) URL count as not configured.
+  const filledIn = /^https?:\/\//i.test(BASE_URL) && !/^YOUR_/i.test(KEY);
+  const configured = Boolean(BASE_URL && KEY && filledIn && !privileged);
   if (!configured && !privileged) {
     console.warn("[supabase] Not configured: copy config.example.js to config.js and fill it in.");
   }
@@ -50,7 +52,7 @@ window.SupabaseDB = (function () {
     return h;
   }
 
-  async function request(path, { method = "GET", body, prefer } = {}) {
+  async function request(path, { method = "GET", body, prefer, raw = false } = {}) {
     if (!configured) {
       throw new SupabaseError("Supabase is not configured.", { kind: "config" });
     }
@@ -79,6 +81,7 @@ window.SupabaseDB = (function () {
         code: detail.code || null,
       });
     }
+    if (raw) return res;
     if (res.status === 201 || res.status === 204) return null;
     return res.json();
   }
@@ -108,10 +111,42 @@ window.SupabaseDB = (function () {
     /** The latest `limit` turns for one contract, returned oldest → newest. */
     async getChatMessages(contractName, { limit = 200 } = {}) {
       const rows = await request(
-        "chat_messages?select=question,response,citation,reasoning,created_at" +
+        "chat_messages?select=question,response,citation,reasoning,agent,created_at" +
           "&contract_name=eq." + encodeURIComponent(contractName) +
           "&order=created_at.desc&limit=" + limit
       );
+      return rows.reverse();
+    },
+
+    /** How many chat responses are saved in total (all contracts). */
+    async countChatMessages() {
+      const res = await request("chat_messages?select=question&limit=1", {
+        prefer: "count=exact",
+        raw: true,
+      });
+      // Content-Range looks like "0-0/42" (or "*/0" when empty).
+      const total = Number(String(res.headers.get("Content-Range") || "").split("/")[1]);
+      if (!Number.isFinite(total)) {
+        throw new SupabaseError("Could not read the number of saved responses.");
+      }
+      return total;
+    },
+
+    /** The newest `limit` responses (all when limit is null), returned oldest → newest.
+        Only the exported fields are requested: no id or created_at. */
+    async getLatestResponses(limit) {
+      const PAGE = 1000; // PostgREST returns at most 1000 rows per request
+      const rows = [];
+      for (let offset = 0; ; offset += PAGE) {
+        const size = limit == null ? PAGE : Math.min(PAGE, limit - rows.length);
+        if (size <= 0) break;
+        const page = await request(
+          "chat_messages?select=question,response,citation,reasoning" +
+            "&order=created_at.desc,id.desc&limit=" + size + "&offset=" + offset
+        );
+        rows.push(...page);
+        if (page.length < size) break;
+      }
       return rows.reverse();
     },
   };
